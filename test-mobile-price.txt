@@ -1,0 +1,13 @@
+﻿/** Location sale prices are edited independently of product metadata and stock average costs. */
+import {useState} from 'react';
+import {useAuth} from '@/features/auth';
+import {Button} from '@/shared/ui';
+import {Text} from '@/shared/ui/Typography';
+import {FormDialog} from '@/shared/ui/FormDialog';
+import {FormField} from '@/shared/ui/FormField';
+import {validMoney} from '@/shared/transactions/amounts';
+import type {InventoryProduct} from './api';
+export function LocationPriceEditor({product,location,onSaved,onClose}:{product:InventoryProduct;location:'SHOP'|'WAREHOUSE';onSaved:()=>void;onClose:()=>void}){
+ const {request}=useAuth(),[amount,setAmount]=useState(product.salePrice??''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ return <FormDialog title={'Sale price - '+(location==='SHOP'?'Shop':'Warehouse')} busy={busy} onClose={onClose}><Text>{product.name}</Text><FormField label="Sale price (PKR)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad" editable={!busy}/>{error&&<Text accessibilityRole="alert">{error}</Text>}<Button title="Save" busy={busy} disabled={busy||!validMoney(amount)} onPress={async()=>{setBusy(true);setError('');try{await request('/inventory/products/'+encodeURIComponent(product.productId)+'/price',undefined,'PUT',{location,amount,expectedVersion:product.priceVersion??0});onSaved()}catch(e){setError(e instanceof Error?e.message:'Unable to update sale price.')}finally{setBusy(false)}}}/></FormDialog>
+}

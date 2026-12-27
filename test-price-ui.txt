@@ -1,0 +1,11 @@
+﻿/** Selling prices belong to the selected location and use optimistic version checks. */
+import {useState} from 'react';
+import {setLocationPrice,type InventoryProduct} from '@supreme/api-client';
+import {useAuth} from '../auth/AuthProvider';
+import {apiBaseUrl} from '../../shared/lib/config';
+import {FormDialog} from '../../shared/components/FormDialog';
+import {Icon} from '../../shared/components/Icon';
+export function LocationPriceEditor({product,location,onSaved}:{product:InventoryProduct;location:'SHOP'|'WAREHOUSE';onSaved:()=>void}){
+ const {session}=useAuth(),[open,setOpen]=useState(false),[amount,setAmount]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ return <><button className="text-button icon-action" title={'Edit sale price for '+product.name} onClick={()=>{setAmount(product.salePrice??'');setError('');setOpen(true)}}><Icon name="edit"/></button><FormDialog id={'price-'+product.productId} title={'Sale price - '+(location==='SHOP'?'Shop':'Warehouse')} open={open} locked={busy} onClose={()=>setOpen(false)}><form onSubmit={async e=>{e.preventDefault();setBusy(true);setError('');try{await setLocationPrice(apiBaseUrl,session?.access_token??'',product.productId,{location,amount,expectedVersion:product.priceVersion??0});setOpen(false);onSaved()}catch(c){setError(c instanceof Error?c.message:'Unable to update price.')}finally{setBusy(false)}}}><label htmlFor="location-sale-price">Sale price (PKR)</label><input id="location-sale-price" value={amount} onChange={e=>setAmount(e.target.value)} inputMode="decimal" required pattern="(0|[1-9][0-9]{0,9})(\.[0-9]{1,2})?" disabled={busy}/>{error&&<p role="alert" className="error">{error}</p>}<div className="form-actions"><button disabled={busy}>{busy?'Saving...':'Save'}</button><button type="button" className="secondary" disabled={busy} onClick={()=>setOpen(false)}>Cancel</button></div></form></FormDialog></>
+}

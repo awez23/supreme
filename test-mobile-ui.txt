@@ -1,0 +1,48 @@
+﻿/** Immediate transfer invoices use durable posting and the source location cost for every line. */
+import {useCallback,useState} from 'react';
+import {randomUUID} from 'expo-crypto';
+import {View} from '@/shared/native';
+import {useAuth} from '@/features/auth';
+import {Button,Table,TableRow,TableCell} from '@/shared/ui';
+import {Text} from '@/shared/ui/Typography';
+import {FormDialog} from '@/shared/ui/FormDialog';
+import {FormField} from '@/shared/ui/FormField';
+import {DropdownField} from '@/shared/ui/DropdownField';
+import {SearchBox} from '@/shared/ui/Panels';
+import {Pagination,ResourceFeedback} from '@/shared/ui/ResourceFeedback';
+import {PostingFeedback} from '@/shared/ui/PostingFeedback';
+import {useFeatureApi} from '@/shared/hooks/use-feature-api';
+import {useLiveResource} from '@/shared/hooks/use-live-resource';
+import {useDebounced} from '@/shared/hooks/use-debounced';
+import {useDurablePosting} from '@/shared/transactions/use-durable-posting';
+import {positiveQuantity,goodsAmount} from '@/shared/transactions/amounts';
+import type {components} from '@/shared/api/generated';
+import {createInventoryApi,type InventoryProduct,type StockTransfer,type StockReceiveCommand} from './api';
+type Doc=components['schemas']['TransferDocument'];
+type Input=components['schemas']['TransferDocumentInput'];
+type Line={product:InventoryProduct;quantity:string};
+const places=[{value:'WAREHOUSE',label:'Warehouse'},{value:'SHOP',label:'Shop'}];
+const place=(v:string)=>v==='SHOP'?'Shop':'Warehouse';
+const total=(lines:Line[])=>goodsAmount(lines.map(l=>({quantity:l.quantity,unitPrice:l.product.costPrice??'0'})));
+export function StockTransfers({onChanged}:{onChanged:()=>void}){
+ const {user}=useAuth(),api=useFeatureApi(createInventoryApi),[page,setPage]=useState(1),[creating,setCreating]=useState(false),[view,setView]=useState<Doc|null>(null),[receiving,setReceiving]=useState<StockTransfer|null>(null);
+ const load=useCallback((signal:AbortSignal)=>api.documents(page,signal),[api,page]),resource=useLiveResource(load,'inventory');
+ const allowed=user?.role==='ADMIN'&&user.permissions.includes('inventory.adjust');
+ const done=()=>{setCreating(false);setReceiving(null);resource.reload();onChanged()};
+ return <View style={{gap:16,minWidth:0}}><Text accessibilityRole="header" style={{fontSize:20,fontWeight:'700'}}>Stock transfers</Text>{allowed&&<Button title="Transfer stock" onPress={()=>setCreating(true)}/>}<ResourceFeedback loading={resource.loading} error={resource.error} reload={resource.reload}/>
+ {resource.value?.items.length?<><Table label="Stock transfers" columns={[{title:'Reference',width:130},{title:'Route',width:160},{title:'Products',width:80},{title:'Stock value',width:120},{title:'Actions',width:110}]}>{resource.value.items.map(d=><TableRow key={d.id}><TableCell>{d.reference}</TableCell><TableCell>{place(d.source)+' to '+place(d.destination)}</TableCell><TableCell>{String(d.items.length)}</TableCell><TableCell>{'PKR '+d.totalValue}</TableCell><TableCell><Button title="View invoice" onPress={()=>setView(d)}/></TableCell></TableRow>)}</Table><Pagination page={page} total={resource.value.total} size={resource.value.pageSize} onChange={setPage}/></>:<Text>No stock transfers.</Text>}
+ {!!resource.value?.legacyPending.length&&<><Text>Previous pending transfers</Text><Table label="Previous pending transfers" columns={[{title:'Product',width:150},{title:'Remaining',width:100},{title:'Actions',width:150}]}>{resource.value.legacyPending.map(t=><TableRow key={t.id}><TableCell>{t.productName}</TableCell><TableCell>{t.remainingQuantity+' '+t.unit}</TableCell><TableCell>{allowed&&<Button title="Complete transfer" onPress={()=>setReceiving(t)}/>}</TableCell></TableRow>)}</Table></>}
+ {creating&&<TransferForm onClose={()=>setCreating(false)} onSaved={done}/>}{receiving&&<ReceiveForm transfer={receiving} onClose={()=>setReceiving(null)} onSaved={done}/>}
+ {view&&<FormDialog title={view.reference} busy={false} onClose={()=>setView(null)}><Text>{place(view.source)+' to '+place(view.destination)}</Text><Table label="Transfer invoice" columns={[{title:'Product',width:150},{title:'Quantity',width:100},{title:'Unit cost',width:100},{title:'Value',width:120}]}>{view.items.map(t=><TableRow key={t.id}><TableCell>{t.productName}</TableCell><TableCell>{t.quantity+' '+t.unit}</TableCell><TableCell>{'PKR '+t.unitCost}</TableCell><TableCell>{'PKR '+goodsAmount([{quantity:t.quantity,unitPrice:t.unitCost}])}</TableCell></TableRow>)}</Table><Text>{'Total stock value: PKR '+view.totalValue}</Text></FormDialog>}
+ </View>
+}
+function TransferForm({onClose,onSaved}:{onClose:()=>void;onSaved:()=>void}){
+ const api=useFeatureApi(createInventoryApi),[source,setSource]=useState<'SHOP'|'WAREHOUSE'>('WAREHOUSE'),[lines,setLines]=useState<Line[]>([]),[query,setQuery]=useState(''),[page,setPage]=useState(1),[picker,setPicker]=useState(false),search=useDebounced(query);
+ const load=useCallback((signal:AbortSignal)=>api.list(search,'active',page,signal,source),[api,search,page,source]),products=useLiveResource(load,'inventory');
+ const state=useDurablePosting<Input>('/inventory/transfer-documents'),locked=state.busy||!!state.pending||!!state.result||!state.ready,destination=source==='WAREHOUSE'?'SHOP':'WAREHOUSE';
+ return <FormDialog title="Transfer stock" busy={locked} onClose={onClose}><View style={{gap:20,minWidth:0}}><DropdownField label="From" value={source} disabled={locked} options={places} onChange={v=>{setSource(v);setLines([]);setPage(1)}}/><DropdownField label="To" value={destination} disabled={locked} options={places} onChange={v=>{setSource(v==='SHOP'?'WAREHOUSE':'SHOP');setLines([]);setPage(1)}}/>
+ <SearchBox value={query} onChange={v=>{if(!locked){setQuery(v);setPicker(true);setPage(1)}}} placeholder="Search and add products"/>{!locked&&<Button title={picker?'Close product list':'Add products'} onPress={()=>setPicker(!picker)} tone="secondary"/>}
+ {picker&&!locked&&<><ResourceFeedback loading={products.loading} error={products.error} reload={products.reload}/>{products.value?.items.filter(p=>!lines.some(l=>l.product.productId===p.productId)).map(p=><Button key={p.productId} title={p.name+' ('+p.quantity+' '+p.unit+')'} disabled={Number(p.quantity)<=0} tone="secondary" onPress={()=>{setLines(ls=>[...ls,{product:p,quantity:'1'}]);setQuery('');setPicker(false)}}/>)}{products.value&&products.value.total>products.value.pageSize&&<Pagination page={page} total={products.value.total} size={products.value.pageSize} onChange={setPage}/>}</>}
+ <Table label="Transfer products" columns={[{title:'Product',width:150},{title:'Quantity',width:140},{title:'Unit cost',width:100},{title:'Value',width:120},{title:'Actions',width:100}]}>{lines.map((l,i)=><TableRow key={l.product.productId}><TableCell><Text>{l.product.name}</Text><Text>{'Available: '+l.product.quantity+' '+l.product.unit}</Text></TableCell><TableCell><FormField label={'Quantity for '+l.product.name} value={l.quantity} keyboardType="decimal-pad" editable={!locked} onChangeText={v=>setLines(ls=>ls.map((x,n)=>n===i?{...x,quantity:v}:x))}/></TableCell><TableCell>{'PKR '+l.product.costPrice}</TableCell><TableCell>{'PKR '+total([l])}</TableCell><TableCell><Button title="Remove" disabled={locked} tone="secondary" onPress={()=>setLines(ls=>ls.filter((_,n)=>n!==i))}/></TableCell></TableRow>)}</Table>
+ <Text style={{fontSize:18,fontWeight:'700'}}>{'Total stock value: PKR '+total(lines)}</Text><PostingFeedback state={state} onDone={onSaved}/>{!state.pending&&!state.result&&<Button title="Transfer stock" busy={state.busy} disabled={locked||!lines.length||lines.some(l=>!positiveQuantity(l.quantity,l.product.decimalQuantity)||Number(l.quantity)>Number(l.product.quantity))} onPress={()=>void state.submit({source,destination,idempotencyKey:randomUUID(),lines:lines.map(l=>({productId:l.product.productId,quantity:l.quantity,expectedLatestMovementId:l.product.locationLatestMovementId??null}))})}/>}</View></FormDialog>
+}

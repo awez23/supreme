@@ -1,0 +1,63 @@
+﻿/** Transfer invoices post all lines atomically and preserve uncertain submissions for safe retry. */
+import { useState } from 'react';
+import { ApiError, getInventory, getTransferDocuments, createTransferDocument, receiveStockTransfer, type InventoryProduct, type TransferDocument, type TransferDocumentInput } from '@supreme/api-client';
+import { useAuth } from '../auth/AuthProvider';
+import { apiBaseUrl } from '../../shared/lib/config';
+import { useResource } from '../../shared/lib/use-resource';
+import { FormDialog } from '../../shared/components/FormDialog';
+import { SelectField } from '../../shared/mui/SelectField';
+import { Pagination } from '../../shared/components/Pagination';
+import { createIdempotencyKey } from '../../shared/lib/idempotency';
+import { stockValue } from './stock-prices';
+import { decimalUnits, decimalText } from '../../shared/lib/decimal';
+import { usePagedSearch } from '../../shared/lib/use-paged-search';
+type Location = 'WAREHOUSE' | 'SHOP';
+type Line = {product:InventoryProduct;quantity:string};
+const places=[{value:'WAREHOUSE',label:'Warehouse'},{value:'SHOP',label:'Shop'}];
+const label=(v:string)=>v==='SHOP'?'Shop':'Warehouse';
+const value=(line:Line)=>stockValue(line.quantity,line.product.costPrice??'0')??'0.00';
+export function StockTransfers({onChanged}:{onChanged:()=>void}) {
+ const {user,session}=useAuth(),token=session?.access_token??'',allowed=user?.role==='ADMIN'&&user.permissions.includes('inventory.adjust');
+ const key='supreme.stock-transfer-document:'+user?.shop.id+':'+user?.userId;
+ const [page,setPage]=useState(1),[creating,setCreating]=useState(false),[view,setView]=useState<TransferDocument|null>(null),[source,setSource]=useState<Location>('WAREHOUSE'),[lines,setLines]=useState<Line[]>([]),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null),[notice,setNotice]=useState<string|null>(null),[picker,setPicker]=useState(false);
+ const [pending,setPending]=useState<TransferDocumentInput|null>(()=>{try{return JSON.parse(localStorage.getItem(key)??'null')}catch{return null}});
+ const {search,setSearch,query,page:productPage,setPage:setProductPage}=usePagedSearch();
+ const destination=source==='WAREHOUSE'?'SHOP':'WAREHOUSE';
+ const history=useResource(signal=>getTransferDocuments(apiBaseUrl,token,page,signal),[token,page]);
+ const products=useResource(creating&&!pending?signal=>getInventory(apiBaseUrl,token,{search:query,status:'active',page:productPage,pageSize:20,location:source},signal):null,[token,creating,source,query,productPage,!!pending]);
+ const total=decimalText(lines.reduce((sum,l)=>sum+(decimalUnits(value(l),2)??0n),0n),2);
+ const close=()=>{if(!busy&&!pending){setCreating(false);setView(null);setError(null)}};
+ const changed=()=>{history.reload();products.reload();onChanged()};
+ async function submit(){
+  if(busy)return;
+  if(!pending&&(!lines.length||lines.some(l=>! /^(0|[1-9][0-9]{0,11})(\.[0-9]{1,3})?$/.test(l.quantity)||Number(l.quantity)<=0||Number(l.quantity)>Number(l.product.quantity)||(!l.product.decimalQuantity&&!Number.isInteger(Number(l.quantity)))))){setError('Enter valid quantities within available stock.');return}
+  const input=pending??{source,destination,lines:lines.map(l=>({productId:l.product.productId,quantity:l.quantity,expectedLatestMovementId:l.product.locationLatestMovementId??null})),idempotencyKey:createIdempotencyKey()};
+  setBusy(true);setError(null);
+  try{localStorage.setItem(key,JSON.stringify(input));setPending(input);await createTransferDocument(apiBaseUrl,token,input);localStorage.removeItem(key);setPending(null);setCreating(false);setLines([]);setNotice('Stock transferred.');changed()}
+  catch(cause){setError(cause instanceof Error?cause.message:'Unable to transfer stock.');if(cause instanceof ApiError&&cause.status<500){localStorage.removeItem(key);setPending(null);setLines([]);products.reload()}}
+  finally{setBusy(false)}
+ }
+ return <section className="stock-transfers">
+  <div className="catalogue-heading"><h2>Stock transfers</h2>{allowed&&<button onClick={()=>{setCreating(true);setLines([]);setError(null)}}>Transfer stock</button>}</div>
+  {notice&&<p role="status" className="success-message">{notice}</p>}{history.error&&<p role="alert" className="error">{history.error}</p>}
+  {history.data?.items.length?<><div className="catalogue-table-wrap"><table className="catalogue-table history-table"><thead><tr><th>Reference</th><th>Date</th><th>From</th><th>To</th><th>Products</th><th>Stock value</th><th>Actions</th></tr></thead><tbody>{history.data.items.map(d=><tr key={d.id}><td data-label="Reference">{d.reference}</td><td data-label="Date">{new Date(d.createdAt).toLocaleDateString('en-PK',{timeZone:'Asia/Karachi'})}</td><td data-label="From">{label(d.source)}</td><td data-label="To">{label(d.destination)}</td><td data-label="Products">{d.items.length}</td><td data-label="Stock value">PKR {d.totalValue}</td><td data-label="Actions"><button className="secondary" onClick={()=>setView(d)}>View invoice</button></td></tr>)}</tbody></table></div><Pagination page={page} total={history.data.total} pageSize={history.data.pageSize} onChange={setPage}/></>:<p className="muted">{history.loading?'Loading transfers...':'No stock transfers.'}</p>}
+  {!!history.data?.legacyPending.length&&<div className="catalogue-table-wrap"><table className="catalogue-table history-table"><caption>Previous pending transfers</caption><thead><tr><th>Product</th><th>From</th><th>To</th><th>Remaining</th><th>Actions</th></tr></thead><tbody>{history.data.legacyPending.map(t=><tr key={t.id}><td data-label="Product">{t.productName}</td><td data-label="From">{label(t.source)}</td><td data-label="To">{label(t.destination)}</td><td data-label="Remaining">{t.remainingQuantity} {t.unit}</td><td data-label="Actions">{allowed&&<LegacyReceive id={t.id} quantity={t.remainingQuantity} onSaved={changed}/>}</td></tr>)}</tbody></table></div>}
+  <FormDialog id="stock-transfer" title={view?.reference??'Transfer stock'} open={creating||!!pending||!!view} locked={busy||!!pending} onClose={close}>
+   {view?<><p>{label(view.source)} to {label(view.destination)}</p><TransferLines items={view.items}/><div className="transfer-total">Total stock value <strong>PKR {view.totalValue}</strong></div></>:<form onSubmit={e=>{e.preventDefault();void submit()}}>
+   <fieldset disabled={busy||!!pending} className="transfer-invoice">
+    <div className="form-grid"><SelectField id="transfer-source" label="From" value={source} options={places} onChange={v=>{setSource(v as Location);setLines([]);setProductPage(1)}}/><SelectField id="transfer-destination" label="To" value={destination} options={places} onChange={v=>{setSource(v==='SHOP'?'WAREHOUSE':'SHOP');setLines([]);setProductPage(1)}}/></div>
+    <div className="transfer-picker"><label htmlFor="transfer-search">Product</label><input id="transfer-search" placeholder="Search and add products" value={search} onFocus={()=>setPicker(true)} onChange={e=>{setSearch(e.target.value);setPicker(true)}} autoComplete="off"/>
+    {picker&&<div className="transfer-options" role="listbox" aria-label="Products">{products.loading?<p>Loading products...</p>:products.data?.items.filter(p=>!lines.some(l=>l.product.productId===p.productId)).map(p=><button key={p.productId} type="button" role="option" aria-selected={false} disabled={Number(p.quantity)<=0} onClick={()=>{setLines(v=>[...v,{product:p,quantity:'1'}]);setSearch('');setPicker(false)}}><strong>{p.name}</strong><span>{p.quantity} {p.unit}</span></button>)}{products.data&&products.data.total>products.data.pageSize&&<Pagination page={productPage} total={products.data.total} pageSize={products.data.pageSize} onChange={setProductPage}/>}<button type="button" className="secondary" onClick={()=>setPicker(false)}>Close list</button></div>}</div>
+    {lines.length>0&&<div className="catalogue-table-wrap"><table className="catalogue-table transfer-lines"><thead><tr><th>Product</th><th>Available</th><th>Quantity</th><th>Unit cost</th><th>Value</th><th></th></tr></thead><tbody>{lines.map((l,i)=><tr key={l.product.productId}><td data-label="Product">{l.product.name}</td><td data-label="Available">{l.product.quantity} {l.product.unit}</td><td data-label="Quantity"><input aria-label={'Quantity for '+l.product.name} inputMode="decimal" value={l.quantity} onChange={e=>setLines(ls=>ls.map((x,n)=>n===i?{...x,quantity:e.target.value}:x))}/></td><td data-label="Unit cost">PKR {l.product.costPrice}</td><td data-label="Value">PKR {value(l)}</td><td data-label="Actions"><button type="button" className="text-button" aria-label={'Remove '+l.product.name} onClick={()=>setLines(ls=>ls.filter((_,n)=>n!==i))}>Remove</button></td></tr>)}</tbody></table></div>}
+    <div className="transfer-total">Total stock value <strong>PKR {total}</strong></div>
+   </fieldset>{(error||products.error)&&<p role="alert" className="error">{error??products.error}</p>}
+   <div className="form-actions"><button disabled={busy||(!pending&&!lines.length)}>{busy?'Saving...':pending?'Retry submission':'Transfer stock'}</button><button type="button" className="secondary" disabled={busy||!!pending} onClick={close}>Cancel</button></div></form>}
+  </FormDialog>
+ </section>
+}
+function TransferLines({items}:{items:TransferDocument['items']}) {return <div className="catalogue-table-wrap"><table className="catalogue-table history-table"><thead><tr><th>Product</th><th>Quantity</th><th>Unit cost</th><th>Value</th></tr></thead><tbody>{items.map(t=><tr key={t.id}><td data-label="Product">{t.productName}</td><td data-label="Quantity">{t.quantity} {t.unit}</td><td data-label="Unit cost">PKR {t.unitCost}</td><td data-label="Value">PKR {stockValue(t.quantity,t.unitCost)}</td></tr>)}</tbody></table></div>}
+function LegacyReceive({id,quantity,onSaved}:{id:string;quantity:string;onSaved:()=>void}){
+ const {session,user}=useAuth(),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const key='supreme.receive:'+user?.shop.id+':'+id;
+ return <><button disabled={busy} className="secondary" onClick={async()=>{setBusy(true);setError('');try{const input=JSON.parse(localStorage.getItem(key)??'null')??{quantity,idempotencyKey:createIdempotencyKey()};localStorage.setItem(key,JSON.stringify(input));await receiveStockTransfer(apiBaseUrl,session?.access_token??'',id,input);localStorage.removeItem(key);onSaved()}catch(e){setError(e instanceof Error?e.message:'Unable to receive stock.');if(e instanceof ApiError&&e.status<500)localStorage.removeItem(key)}finally{setBusy(false)}}}>Complete transfer</button>{error&&<p role="alert" className="error">{error}</p>}</>
+}

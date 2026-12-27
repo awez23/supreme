@@ -1,0 +1,13 @@
+# Files excluded from manual `gcloud builds submit` uploads. Cloud Build triggers build from GitHub instead.
+.gcloudignore
+.git/
+.github/
+.env
+.env.*
+node_modules/
+dist/
+coverage/
+test-results/
+playwright-report/
+tests/
+*.log

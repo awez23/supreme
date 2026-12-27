@@ -1,0 +1,42 @@
+# Builds one image per commit and swaps it into a single Cloud Run service.
+# Two Cloud Build triggers use this file with different substitutions:
+#   push to development -> _SERVICE=supreme-app-dev, _VITE_API_BASE_URL=<development API URL>
+#   push to production  -> _SERVICE=supreme-app,     _VITE_API_BASE_URL=<production API URL>
+# The API URL is baked into the bundle, so an image built for one environment never serves the other.
+
+steps:
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --build-arg=VITE_API_BASE_URL=${_VITE_API_BASE_URL}
+      - -t
+      - asia-south1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/${_SERVICE}:$COMMIT_SHA
+      - .
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "asia-south1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/${_SERVICE}:$COMMIT_SHA"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=asia-south1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/${_SERVICE}:$COMMIT_SHA
+      - --region=${_REGION}
+      - --allow-unauthenticated
+      - --quiet
+
+images:
+  - "asia-south1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/${_SERVICE}:$COMMIT_SHA"
+
+substitutions:
+  _SERVICE: supreme-app-dev
+  _REGION: asia-south1
+  _VITE_API_BASE_URL: ""
+
+options:
+  logging: CLOUD_LOGGING_ONLY
